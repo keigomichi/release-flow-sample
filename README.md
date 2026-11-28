@@ -7,7 +7,7 @@
 
 1. `create-release-pr`（main から dispatch）: `release-X.Y.Z` / `hotfix-X.Y.Z` を作り、pubspec の bump を含む main への PR を開く
 2. PR を Approve
-3. `create-tag`（main から dispatch、PR 番号）: open・同じ repo・merge 可能・`reviewDecision=APPROVED`・head への Approve 数（`vars.REQUIRED_APPROVALS`、既定 3）を確かめ、head にタグ `X.Y.Z-N` を API で作る
+3. `create-tag`（main から dispatch、PR 番号）: open・同じ repo・`reviewDecision=APPROVED`・head への Approve 数（`vars.REQUIRED_APPROVALS`、既定 3）を確かめ、head にタグ `X.Y.Z-N` を API で作る
 4. `deploy-store`（タグの push）: `setup` → `build-{ios,android}`（`build/store_app`）→ `publish-{ios,android}`（`store`、承認）→ `update-monitoring-alerts`。job はすべて deploy-store.yml に直接書き、タグ時点の定義で動く
 
 pool は `deploy-store.yml@refs/tags/X.Y.Z-N` の job で、environment が合うときだけ通す。定義はタグ（= create-tag が Approve を確かめた head）のものが使われる。

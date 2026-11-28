@@ -48,25 +48,19 @@ jobs:
           OWNER="${REPO%/*}"
           NAME="${REPO#*/}"
 
-          # mergeable は GitHub が計算し終えるまで UNKNOWN になる
-          for _ in 1 2 3 4 5 6; do
-            # shellcheck disable=SC2016
-            PR=$(gh api graphql -F owner="$OWNER" -F name="$NAME" -F number="$PR_NUMBER" -f query='
-              query($owner: String!, $name: String!, $number: Int!) {
-                repository(owner: $owner, name: $name) {
-                  pullRequest(number: $number) {
-                    state isCrossRepository baseRefName headRefName headRefOid
-                    mergeable mergeStateStatus reviewDecision
-                    latestOpinionatedReviews(first: 100) {
-                      nodes { state authorCanPushToRepository author { login } commit { oid } }
-                    }
+          # shellcheck disable=SC2016
+          PR=$(gh api graphql -F owner="$OWNER" -F name="$NAME" -F number="$PR_NUMBER" -f query='
+            query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  state isCrossRepository baseRefName headRefName headRefOid reviewDecision
+                  latestOpinionatedReviews(first: 100) {
+                    nodes { state authorCanPushToRepository author { login } commit { oid } }
                   }
                 }
-              }' -q .data.repository.pullRequest)
-            [ "$(jq -r .mergeable <<<"$PR")" != UNKNOWN ] && break
-            sleep 5
-          done
-          jq '{state, isCrossRepository, baseRefName, headRefName, headRefOid, mergeable, mergeStateStatus, reviewDecision}' <<<"$PR"
+              }
+            }' -q .data.repository.pullRequest)
+          jq '{state, isCrossRepository, baseRefName, headRefName, headRefOid, reviewDecision}' <<<"$PR"
 
           fail() { echo "::error::$1"; exit 1; }
           [ "$(jq -r .state <<<"$PR")" = OPEN ] || fail "PR が open ではない"
@@ -75,7 +69,6 @@ jobs:
           HEAD_REF=$(jq -r .headRefName <<<"$PR")
           [[ "$HEAD_REF" =~ ^(release|hotfix)-([0-9]+\.[0-9]+\.[0-9]+)$ ]] || fail "head が release-* / hotfix-* ではない: $HEAD_REF"
           BRANCH_VERSION="${BASH_REMATCH[2]}"
-          [ "$(jq -r .mergeable <<<"$PR")" = MERGEABLE ] || fail "マージできない（conflict）"
           [ "$(jq -r .reviewDecision <<<"$PR")" = APPROVED ] || fail "reviewDecision が APPROVED ではない"
 
           HEAD_SHA=$(jq -r .headRefOid <<<"$PR")

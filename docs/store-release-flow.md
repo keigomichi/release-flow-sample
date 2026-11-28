@@ -25,7 +25,7 @@ flowchart LR
   dispatch["main からの workflow_dispatch<br/>入力: release / hotfix PR の番号"] --> create_tag
 
   subgraph tagging["trusted: create-tag.yml（main の定義）"]
-    create_tag["マージ可能か・head に 3 Approve があるかを確かめ<br/>GitHub App で head の commit にタグを作る"]
+    create_tag["head に 3 Approve があるかを確かめ<br/>GitHub App で head の commit にタグを作る"]
   end
 
   create_tag --> tag["リリースタグの push<br/>X.Y.Z-N"]
@@ -44,7 +44,7 @@ flowchart LR
 
 OTA と違い、store はビルドの時点で本番の証明書と secret が要る。そのため、ビルドを untrusted に置くことはできず、ビルドごと trusted なトリガーに移す。ガイドの「tag で起動する workflow」の形にし、今の「申請してからタグを作る」順序を「タグを作ってから、そのタグで申請する」に入れ替える。`create-store` ラベルは廃止する。
 
-タグは、release / hotfix PR の上ではなく、trusted な場所から打つ。PR のラベルで起動する今の `create-tag.yml` は、PR の head の定義で動くので、そこに置いた GitHub App の鍵を PR の変更で使えてしまう。そこで、`create-tag.yml` を main からの `workflow_dispatch` に変え、入力に PR の番号を受け取る。タグを打つ前に、PR が open で同じ repo の `release-*` / `hotfix-*` から出ていること、マージ可能（conflict がなく、`reviewDecision` が `APPROVED`）であること、head の commit に 3 人の Approve があることを確かめる。Approve は、各レビュアーの最新のレビューが head の commit に対する Approve であるものだけを数え、古い commit への Approve は無効（stale）として扱う。`reviewDecision` は、main の ruleset で stale な Approve を取り消していないと、Approve の後に commit を足しても `APPROVED` のままになる（この repo で確認）ので、これだけでは判定に使えない。タグは、確かめた head の commit に、checkout せず API で作る。tagger の GitHub App の鍵は、Deployment branches を main に限った environment `tag` に置き、ほかの branch の workflow から使えないようにする。`create-tag` ラベルは廃止する。
+タグは、release / hotfix PR の上ではなく、trusted な場所から打つ。PR のラベルで起動する今の `create-tag.yml` は、PR の head の定義で動くので、そこに置いた GitHub App の鍵を PR の変更で使えてしまう。そこで、`create-tag.yml` を main からの `workflow_dispatch` に変え、入力に PR の番号を受け取る。タグを打つ前に、PR が open で同じ repo の `release-*` / `hotfix-*` から出ていること、`reviewDecision` が `APPROVED` であること、head の commit に 3 人の Approve があることを確かめる。main と conflict するかは見ない。タグを付けてビルドするのは head の commit そのもので、main と merge した結果ではないためである。古いタグから切る hotfix は main と conflict しやすく、ここで止めると conflict を直すたびに head が進んで Approve し直しになる。conflict は、提出の後で main に戻すときに直す。Approve は、各レビュアーの最新のレビューが head の commit に対する Approve であるものだけを数え、古い commit への Approve は無効（stale）として扱う。`reviewDecision` は、main の ruleset で stale な Approve を取り消していないと、Approve の後に commit を足しても `APPROVED` のままになる（この repo で確認）ので、これだけでは判定に使えない。タグは、確かめた head の commit に、checkout せず API で作る。tagger の GitHub App の鍵は、Deployment branches を main に限った environment `tag` に置き、ほかの branch の workflow から使えないようにする。`create-tag` ラベルは廃止する。
 
 ruleset の承認数（Required approvals）は、PR の base の branch に対してかかる。release / hotfix PR の base は main なので、release / hotfix ブランチの ruleset では「この PR に 3 Approve」を強制できず、main の ruleset で 3 にすると通常の PR にも 3 Approve が要る。そのため、3 Approve と stale の判定は `create-tag.yml` で行う。
 
