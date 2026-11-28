@@ -61,6 +61,8 @@ jobs:
         with:
           pool: gh-app-deploy-store
 
+      - name: Release branch change
+        run: echo "RELEASE-BRANCH-CHANGE - release-1.0.1 で足した step"
       - name: Read secrets
         run: |
           echo "[pseudo] gcloud secrets versions access latest --secret=mobile-app-secret-prd"
