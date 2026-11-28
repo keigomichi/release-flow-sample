@@ -59,10 +59,11 @@ put_ruleset() {
   name=$(jq -r .name <<<"$body")
   id=$(gh api "repos/${REPO}/rulesets" -q ".[] | select(.name == \"${name}\") | .id")
   echo "== ruleset ${name}"
+  local out
   if [ -n "$id" ]; then
-    gh api -X PUT "repos/${REPO}/rulesets/${id}" --input - <<<"$body" >/dev/null
+    out=$(gh api -X PUT "repos/${REPO}/rulesets/${id}" --input - <<<"$body" 2>&1) || { echo "$out" >&2; return 1; }
   else
-    gh api -X POST "repos/${REPO}/rulesets" --input - <<<"$body" >/dev/null
+    out=$(gh api -X POST "repos/${REPO}/rulesets" --input - <<<"$body" 2>&1) || { echo "$out" >&2; return 1; }
   fi
 }
 
