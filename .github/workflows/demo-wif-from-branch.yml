@@ -1,0 +1,30 @@
+# 検証用: タグ以外（main からの dispatch）では build/store_app にも pool にも入れないことを示す。
+# 両方の job が失敗するのが期待どおり。
+name: demo-wif-from-branch
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  with-environment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: build/store_app
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - run: echo "ここに来たら environment のタグ制限が効いていない"
+
+  without-environment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: keigomichi/release-flow-sample/.github/actions/pseudo-wif@main
+        with:
+          pool: gh-app-deploy-store

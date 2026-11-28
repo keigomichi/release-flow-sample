@@ -1,0 +1,105 @@
+name: create-release-pr
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: release は main から、hotfix は base_tag から branch を切る
+        type: choice
+        options: [release, hotfix]
+        default: release
+      version:
+        description: リリースするバージョン（X.Y.Z）
+        type: string
+        required: true
+      base_tag:
+        description: hotfix の元にするリリースタグ（X.Y.Z-N）。release では使わない
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: create-release-pr
+  cancel-in-progress: false
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    permissions: {}
+    steps:
+      - name: Validate inputs
+        env:
+          REF: ${{ github.ref }}
+          KIND: ${{ inputs.kind }}
+          VERSION: ${{ inputs.version }}
+          BASE_TAG: ${{ inputs.base_tag }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::main から起動する（今は $REF）"; exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version は X.Y.Z"; exit 1
+          fi
+          if [ "$KIND" = hotfix ] && ! [[ "$BASE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]; then
+            echo "::error::hotfix には base_tag（X.Y.Z-N）が要る"; exit 1
+          fi
+
+      - id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.TAGGER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TAGGER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Create branch and PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          KIND: ${{ inputs.kind }}
+          VERSION: ${{ inputs.version }}
+          BASE_TAG: ${{ inputs.base_tag }}
+        run: |
+          set -euo pipefail
+          BRANCH="${KIND}-${VERSION}"
+
+          if gh api "repos/${REPO}/git/ref/heads/${BRANCH}" >/dev/null 2>&1; then
+            echo "::error::${BRANCH} はすでにある"; exit 1
+          fi
+
+          if [ "$KIND" = release ]; then
+            BASE_SHA=$(gh api "repos/${REPO}/git/ref/heads/main" -q .object.sha)
+          else
+            BASE_SHA=$(gh api "repos/${REPO}/commits/refs/tags/${BASE_TAG}" -q .sha)
+          fi
+
+          CURRENT=$(gh api "repos/${REPO}/contents/pubspec.yaml?ref=${BASE_SHA}" -q .content | base64 -d)
+          CURRENT_BUILD=$(sed -nE 's/^version: [0-9]+\.[0-9]+\.[0-9]+\+([0-9]+)$/\1/p' <<<"$CURRENT")
+          if [ -z "$CURRENT_BUILD" ]; then
+            echo "::error::pubspec.yaml の version を読めない"; exit 1
+          fi
+          NEXT="${VERSION}+$((CURRENT_BUILD + 1))"
+          UPDATED=$(sed -E "s/^version: .*/version: ${NEXT}/" <<<"$CURRENT")
+
+          # branch を作ってから push すると release-* の ruleset（PR 必須）に当たるので、
+          # bump の commit を API で先に作り、その commit を指す branch を作る
+          BASE_TREE=$(gh api "repos/${REPO}/git/commits/${BASE_SHA}" -q .tree.sha)
+          BLOB=$(jq -n --arg c "$UPDATED" '{content: $c, encoding: "utf-8"}' \
+            | gh api "repos/${REPO}/git/blobs" --input - -q .sha)
+          TREE=$(jq -n --arg base "$BASE_TREE" --arg blob "$BLOB" \
+            '{base_tree: $base, tree: [{path: "pubspec.yaml", mode: "100644", type: "blob", sha: $blob}]}' \
+            | gh api "repos/${REPO}/git/trees" --input - -q .sha)
+          COMMIT=$(jq -n --arg tree "$TREE" --arg parent "$BASE_SHA" --arg msg "chore: bump version to ${NEXT}" \
+            '{message: $msg, tree: $tree, parents: [$parent]}' \
+            | gh api "repos/${REPO}/git/commits" --input - -q .sha)
+          gh api "repos/${REPO}/git/refs" -f ref="refs/heads/${BRANCH}" -f sha="$COMMIT" >/dev/null
+
+          URL=$(gh api "repos/${REPO}/pulls" -f base=main -f head="$BRANCH" \
+            -f title="${KIND}: ${VERSION}" \
+            -f body="${KIND} ${NEXT} のリリース PR（create-release-pr で作成）" -q .html_url)
+          echo "::notice::${URL}"
+          echo "- ${URL}" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,237 @@
+name: deploy-store
+
+on:
+  push:
+    tags:
+      - "*.*.*-*"
+
+permissions: {}
+
+concurrency:
+  group: deploy-store-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      build_number: ${{ steps.version.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$(grep -E '^version: ' pubspec.yaml)" =~ ^version:\ ([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)$ ]]; then
+            echo "::error::pubspec.yaml の version を読めない"; exit 1
+          fi
+          if [ "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}" != "$TAG" ]; then
+            echo "::error::タグ ${TAG} と pubspec.yaml の ${BASH_REMATCH[1]}+${BASH_REMATCH[2]} が一致しない"; exit 1
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "version=${BASH_REMATCH[1]}"
+            echo "build_number=${BASH_REMATCH[2]}"
+          } >> "$GITHUB_OUTPUT"
+          echo "[pseudo] コード生成"
+
+  build-ios:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: build/store_app
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: keigomichi/release-flow-sample/.github/actions/pseudo-wif@main
+        with:
+          pool: gh-app-deploy-store
+
+      - name: Read secrets
+        run: |
+          echo "[pseudo] gcloud secrets versions access latest --secret=mobile-app-secret-prd"
+          echo "[pseudo] gcloud secrets versions access latest --secret=native-ios-app-secret-prd"
+          echo "[pseudo] gcloud secrets versions access latest --secret=ios-cert-store"
+
+      - name: Build
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          BUILD_NUMBER: ${{ needs.setup.outputs.build_number }}
+          SHA: ${{ github.sha }}
+          STORE_API_KEY: ${{ secrets.STORE_API_KEY }}
+        run: |
+          set -euo pipefail
+          echo "[pseudo] ios のストア版をビルド"
+          mkdir -p out
+          printf 'os=ios\nversion=%s\nbuild_number=%s\nsha=%s\n' "$VERSION" "$BUILD_NUMBER" "$SHA" > out/app.ipa
+          echo "symbols for $VERSION+$BUILD_NUMBER" > out/dSYM
+          if [ -n "$STORE_API_KEY" ]; then
+            echo "::error::ビルドの job に提出の鍵が見えている"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store-ios
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: build/store_app
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: keigomichi/release-flow-sample/.github/actions/pseudo-wif@main
+        with:
+          pool: gh-app-deploy-store
+
+      - name: Read secrets
+        run: |
+          echo "[pseudo] gcloud secrets versions access latest --secret=mobile-app-secret-prd"
+          echo "[pseudo] gcloud secrets versions access latest --secret=native-android-app-secret-prd"
+          echo "[pseudo] gcloud secrets versions access latest --secret=android-keystore"
+
+      - name: Build
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          BUILD_NUMBER: ${{ needs.setup.outputs.build_number }}
+          SHA: ${{ github.sha }}
+          STORE_API_KEY: ${{ secrets.STORE_API_KEY }}
+        run: |
+          set -euo pipefail
+          echo "[pseudo] android のストア版をビルド"
+          mkdir -p out
+          printf 'os=android\nversion=%s\nbuild_number=%s\nsha=%s\n' "$VERSION" "$BUILD_NUMBER" "$SHA" > out/app.aab
+          echo "symbols for $VERSION+$BUILD_NUMBER" > out/mapping.txt
+          if [ -n "$STORE_API_KEY" ]; then
+            echo "::error::ビルドの job に提出の鍵が見えている"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store-android
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-ios:
+    needs: [setup, build-ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: store
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-ios
+          path: out/
+
+      - name: Verify artifact
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          BUILD_NUMBER: ${{ needs.setup.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          # artifact の中身はファイルとして読むだけで実行しない
+          grep -qx "version=$VERSION" out/app.ipa
+          grep -qx "build_number=$BUILD_NUMBER" out/app.ipa
+          cat out/app.ipa
+
+      - uses: keigomichi/release-flow-sample/.github/actions/pseudo-wif@main
+        with:
+          pool: gh-app-publish-store
+
+      - name: Submit
+        env:
+          STORE_API_KEY: ${{ secrets.STORE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$STORE_API_KEY" ]; then
+            echo "::error::environment store の STORE_API_KEY が読めない"; exit 1
+          fi
+          echo "[pseudo] fastlane ios deliver（App Store Connect、メタデータは fastlane/ios/metadata と RELEASENOTES.md）"
+          ls fastlane/ios/metadata RELEASENOTES.md
+          echo "[pseudo] gcloud storage cp out/dSYM gs://app-debug-symbols-prd/store/"
+          echo "[pseudo] Slack に通知"
+
+  publish-android:
+    needs: [setup, build-android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: store
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-android
+          path: out/
+
+      - name: Verify artifact
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          BUILD_NUMBER: ${{ needs.setup.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          # artifact の中身はファイルとして読むだけで実行しない
+          grep -qx "version=$VERSION" out/app.aab
+          grep -qx "build_number=$BUILD_NUMBER" out/app.aab
+          cat out/app.aab
+
+      - uses: keigomichi/release-flow-sample/.github/actions/pseudo-wif@main
+        with:
+          pool: gh-app-publish-store
+
+      - name: Submit
+        env:
+          STORE_API_KEY: ${{ secrets.STORE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$STORE_API_KEY" ]; then
+            echo "::error::environment store の STORE_API_KEY が読めない"; exit 1
+          fi
+          echo "[pseudo] fastlane android supply（Google Play、メタデータは fastlane/android/metadata と RELEASENOTES.md）"
+          ls fastlane/android/metadata RELEASENOTES.md
+          echo "[pseudo] gcloud storage cp out/mapping.txt gs://app-debug-symbols-prd/store/"
+          echo "[pseudo] Slack に通知"
+
+  update-monitoring-alerts:
+    needs: [publish-ios, publish-android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: echo "[pseudo] Datadog の monitor を更新"

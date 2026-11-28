@@ -1,0 +1,75 @@
+name: pseudo-wif
+description: >-
+  WIF の代わり。OIDC トークンを実際に取得し、GCP の provider の attribute condition に当たる条件を
+  ここで評価する。ops で定義する pool の条件を模したもの（GCP 側にあり、タグの中身では変えられない）なので、呼び出し側は @main で参照する。
+inputs:
+  pool:
+    description: 認証する pool の名前
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        POOL: ${{ inputs.pool }}
+      run: |
+        set -euo pipefail
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::OIDC トークンを取れない（job に id-token: write がない）"
+          exit 1
+        fi
+        TOKEN=$(curl -sSf -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+          "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=pseudo-wif" | jq -r .value)
+        TOKEN="$TOKEN" python3 - <<'PY'
+        import base64, json, os, re, sys
+
+        REPO = "keigomichi/release-flow-sample"
+        WF = f"{REPO}/.github/workflows"
+        # deploy-store.yml の job から、リリースタグの push で、決まった environment にいるときだけ通す。
+        # job_workflow_ref はタグを指すので、定義の中身ではなく「承認済みの head にしかタグを作れない」ことに頼る
+        TAG_REF = r"refs/tags/[0-9]+\.[0-9]+\.[0-9]+-[0-9]+"
+        JOB_WF = rf"{WF}/deploy-store\.yml@{TAG_REF}"
+        POOLS = {
+            "gh-app-deploy-store": {
+                "event_name": ["push"],
+                "ref_type": ["tag"],
+                "ref": TAG_REF,
+                "job_workflow_ref": JOB_WF,
+                "environment": ["build/store_app"],
+            },
+            "gh-app-publish-store": {
+                "event_name": ["push"],
+                "ref_type": ["tag"],
+                "ref": TAG_REF,
+                "job_workflow_ref": JOB_WF,
+                "environment": ["store"],
+            },
+        }
+
+        pool = os.environ["POOL"]
+        payload = os.environ["TOKEN"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        keys = ["repository", "event_name", "ref", "ref_type", "workflow_ref",
+                "job_workflow_ref", "environment", "actor", "sha"]
+        print("OIDC claims:")
+        for k in keys:
+            print(f"  {k}: {claims.get(k)}")
+
+        if pool not in POOLS:
+            print(f"::error::未定義の pool: {pool}")
+            sys.exit(1)
+        cond = {"repository": [REPO], **POOLS[pool]}
+        def ok(value, allowed):
+            if isinstance(allowed, str):
+                return value is not None and re.fullmatch(allowed, value) is not None
+            return value in allowed
+
+        failed = [k for k, allowed in cond.items() if not ok(claims.get(k), allowed)]
+        if not failed and not claims["job_workflow_ref"].endswith("@" + claims["ref"]):
+            failed = ["job_workflow_ref"]
+        for k in failed:
+            print(f"::error::{pool}: {k}={claims.get(k)!r} は許可されていない（許可: {cond[k]}）")
+        if failed:
+            sys.exit(1)
+        print(f"[pseudo] {pool} で認証できた（実際は google-github-actions/auth で STS と交換する）")
+        PY

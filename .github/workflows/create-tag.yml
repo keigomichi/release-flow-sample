@@ -1,0 +1,101 @@
+name: create-tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: release / hotfix PR の番号
+        type: number
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: create-tag
+  cancel-in-progress: false
+
+jobs:
+  create-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: tag
+    permissions: {}
+    steps:
+      - name: Check ref
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::main から起動する（今は $REF）"; exit 1
+          fi
+
+      - id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.TAGGER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TAGGER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: read
+
+      - name: Verify PR and create tag
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          REQUIRED_APPROVALS: ${{ vars.REQUIRED_APPROVALS || '3' }}
+        run: |
+          set -euo pipefail
+          OWNER="${REPO%/*}"
+          NAME="${REPO#*/}"
+
+          # mergeable は GitHub が計算し終えるまで UNKNOWN になる
+          for _ in 1 2 3 4 5 6; do
+            # shellcheck disable=SC2016
+            PR=$(gh api graphql -F owner="$OWNER" -F name="$NAME" -F number="$PR_NUMBER" -f query='
+              query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $number) {
+                    state isCrossRepository baseRefName headRefName headRefOid
+                    mergeable mergeStateStatus reviewDecision
+                    latestOpinionatedReviews(first: 100) {
+                      nodes { state authorCanPushToRepository author { login } commit { oid } }
+                    }
+                  }
+                }
+              }' -q .data.repository.pullRequest)
+            [ "$(jq -r .mergeable <<<"$PR")" != UNKNOWN ] && break
+            sleep 5
+          done
+          jq '{state, isCrossRepository, baseRefName, headRefName, headRefOid, mergeable, mergeStateStatus, reviewDecision}' <<<"$PR"
+
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$(jq -r .state <<<"$PR")" = OPEN ] || fail "PR が open ではない"
+          [ "$(jq -r .isCrossRepository <<<"$PR")" = false ] || fail "fork からの PR"
+          [ "$(jq -r .baseRefName <<<"$PR")" = main ] || fail "base が main ではない"
+          HEAD_REF=$(jq -r .headRefName <<<"$PR")
+          [[ "$HEAD_REF" =~ ^(release|hotfix)-([0-9]+\.[0-9]+\.[0-9]+)$ ]] || fail "head が release-* / hotfix-* ではない: $HEAD_REF"
+          BRANCH_VERSION="${BASH_REMATCH[2]}"
+          [ "$(jq -r .mergeable <<<"$PR")" = MERGEABLE ] || fail "マージできない（conflict）"
+          [ "$(jq -r .reviewDecision <<<"$PR")" = APPROVED ] || fail "reviewDecision が APPROVED ではない"
+
+          HEAD_SHA=$(jq -r .headRefOid <<<"$PR")
+          echo "各レビュアーの最新のレビュー:"
+          jq -r '.latestOpinionatedReviews.nodes[] | "  \(.author.login) \(.state) \(.commit.oid)"' <<<"$PR"
+          APPROVALS=$(jq --arg head "$HEAD_SHA" '[.latestOpinionatedReviews.nodes[]
+            | select(.state == "APPROVED" and .commit.oid == $head and .authorCanPushToRepository)] | length' <<<"$PR")
+          echo "head ${HEAD_SHA} への Approve: ${APPROVALS} / ${REQUIRED_APPROVALS}"
+          [ "$APPROVALS" -ge "$REQUIRED_APPROVALS" ] || fail "head への Approve が足りない（古い commit への Approve は数えない）"
+
+          PUBSPEC=$(gh api "repos/${REPO}/contents/pubspec.yaml?ref=${HEAD_SHA}" -q .content | base64 -d)
+          if ! [[ "$(grep -E '^version: ' <<<"$PUBSPEC")" =~ ^version:\ ([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)$ ]]; then
+            fail "pubspec.yaml の version を読めない"
+          fi
+          [ "${BASH_REMATCH[1]}" = "$BRANCH_VERSION" ] || fail "pubspec.yaml の version（${BASH_REMATCH[1]}）が branch 名と違う"
+          TAG="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+
+          if gh api "repos/${REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            fail "タグ ${TAG} はすでにある（作り直さない。ビルド番号を上げる）"
+          fi
+          gh api "repos/${REPO}/git/refs" -f ref="refs/tags/${TAG}" -f sha="$HEAD_SHA" >/dev/null
+          echo "::notice::${HEAD_SHA} にタグ ${TAG} を作成"
+          echo "タグ \`${TAG}\` を \`${HEAD_SHA}\` に作成" >> "$GITHUB_STEP_SUMMARY"
